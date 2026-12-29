@@ -31,6 +31,7 @@ div[data-testid="stMetric"] {background:#161b22;border:1px solid #30363d;padding
 for key, default in {
     "messages": [], "activity": [], "analysis": None, "repo_info": None,
     "languages": {}, "repo_url": "", "readme": "", "last_error": None,
+    "available_gemini_models": [],
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -44,7 +45,7 @@ def log_activity(message: str) -> None:
 
 
 def get_agent(api_key: str) -> RepositoryAnalystAgent:
-    return RepositoryAnalystAgent(api_key, log_activity)
+    return RepositoryAnalystAgent(api_key, log_activity, model=st.session_state.get("selected_gemini_model"))
 
 
 with st.sidebar:
@@ -60,13 +61,55 @@ with st.sidebar:
     mongo_default = os.getenv("MONGODB_URI", "") or secret_mongo_uri
     gemini_key = st.text_input("Gemini API key", type="password", value=gemini_default,
                                help="Used only for this Streamlit session. Never stored in source code.")
+
+    if st.button("Load available Gemini models", use_container_width=True):
+        if not gemini_key.strip():
+            st.warning("Enter your Gemini API key before loading models.")
+        else:
+            try:
+                from google import genai
+                model_client = genai.Client(api_key=gemini_key.strip())
+                discovered = []
+                for model_info in model_client.models.list():
+                    model_name = str(getattr(model_info, "name", "") or "")
+                    actions = getattr(model_info, "supported_actions", None) or []
+                    short_name = model_name.removeprefix("models/")
+                    if short_name.startswith("gemini-") and (
+                        not actions or "generateContent" in actions
+                    ):
+                        discovered.append(short_name)
+                st.session_state.available_gemini_models = sorted(set(discovered))
+                if discovered:
+                    st.success(f"Loaded {len(discovered)} Gemini models available to this API key.")
+                else:
+                    st.warning("No Gemini models supporting content generation were returned for this key.")
+            except Exception as exc:
+                st.error(f"Could not load models: {exc}")
+
+    default_models = [
+        "gemini-3.8-flash",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+    ]
+    model_options = st.session_state.available_gemini_models or default_models
+    preferred_model = st.session_state.get("selected_gemini_model", model_options[0])
+    if preferred_model not in model_options:
+        preferred_model = model_options[0]
+    selected_gemini_model = st.selectbox(
+        "Gemini model",
+        options=model_options,
+        index=model_options.index(preferred_model),
+        help="Load available models to populate this list from Google's API for your key."
+    )
+    st.session_state.selected_gemini_model = selected_gemini_model
+
     if st.button("Validate Gemini key", use_container_width=True):
         if not gemini_key.strip():
             st.error("Enter a Gemini API key first.")
         else:
             from google import genai
             client = genai.Client(api_key=gemini_key.strip())
-            validation_model = "gemini-3.8-flash"
+            validation_model = selected_gemini_model
             validation_error = None
             for attempt in range(4):
                 try:

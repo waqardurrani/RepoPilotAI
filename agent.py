@@ -26,10 +26,11 @@ def _is_retryable(exc: Exception) -> bool:
 class RepositoryAnalystAgent:
     """Builds a single CrewAI agent and delegates repository inspection to three real tools."""
 
-    def __init__(self, api_key: str, activity: Callable[[str], None] | None = None):
+    def __init__(self, api_key: str, activity: Callable[[str], None] | None = None, model: str | None = None):
         if not api_key or not api_key.strip():
             raise ValueError("A Gemini API key is required to ask the analyst.")
         self.api_key = api_key.strip()
+        self.selected_model = (model or "gemini-2.5-flash").removeprefix("models/")
         self.activity = activity or (lambda _message: None)
         self.client = GitHubClient()
         self.tools = [
@@ -64,12 +65,13 @@ class RepositoryAnalystAgent:
 
     def _run_with_fallback(self, prompt: str) -> str:
         last_error: Exception | None = None
-        for model in GEMINI_MODELS:
+        model_candidates = [self.selected_model] + [m.removeprefix("gemini/") for m in GEMINI_MODELS if m.removeprefix("gemini/") != self.selected_model]
+        for model in model_candidates:
             for attempt in range(3):
                 try:
                     self.activity(f"Starting RepositoryAnalystAgent with {model} (attempt {attempt + 1}/3)")
                     llm = LLM(
-                        model=model,
+                        model=f"gemini/{model}",
                         api_key=self.api_key,
                         temperature=0.2,
                         max_tokens=4096,
