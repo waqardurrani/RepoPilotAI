@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -63,13 +64,45 @@ with st.sidebar:
         if not gemini_key.strip():
             st.error("Enter a Gemini API key first.")
         else:
-            try:
-                from google import genai
-                client = genai.Client(api_key=gemini_key.strip())
-                client.models.generate_content(model="gemini-3.8-flash", contents="Reply with OK.")
-                st.success("Gemini key validated.")
-            except Exception as exc:
-                st.error(f"Validation failed: {exc}")
+            from google import genai
+            client = genai.Client(api_key=gemini_key.strip())
+            validation_model = "gemini-3.8-flash"
+            validation_error = None
+            for attempt in range(4):
+                try:
+                    client.models.generate_content(
+                        model=validation_model,
+                        contents="Reply with OK.",
+                    )
+                    validation_error = None
+                    break
+                except Exception as exc:
+                    validation_error = exc
+                    error_text = str(exc).lower()
+                    is_temporary = any(
+                        marker in error_text
+                        for marker in ("503", "unavailable", "429", "resource_exhausted", "rate limit")
+                    )
+                    if not is_temporary or attempt == 3:
+                        break
+                    delay = 2 ** attempt
+                    st.info(f"Gemini is temporarily busy. Retrying validation in {delay} seconds…")
+                    time.sleep(delay)
+
+            if validation_error is None:
+                st.success(f"Gemini key validated with {validation_model}.")
+            elif any(marker in str(validation_error).lower() for marker in ("503", "unavailable")):
+                st.warning(
+                    "Gemini is temporarily overloaded (503). Your key has not been confirmed invalid. "
+                    "Please wait a little and validate again."
+                )
+            elif any(marker in str(validation_error).lower() for marker in ("429", "resource_exhausted", "rate limit")):
+                st.warning(
+                    "Gemini rate limit or quota reached (429). Your key has not been confirmed invalid. "
+                    "Check your Google AI Studio quota and try again later."
+                )
+            else:
+                st.error(f"Validation failed: {validation_error}")
     st.markdown("---")
     mongo_uri = st.text_input("MongoDB Atlas URI (optional)", type="password",
                               value=mongo_default,
