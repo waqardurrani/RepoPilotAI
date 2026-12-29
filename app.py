@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import re
 import time
+import queue
+import concurrent.futures
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -65,14 +67,56 @@ def make_agent_activity_logger():
     return append_activity
 
 
-def get_agent(api_key: str) -> RepositoryAnalystAgent:
-    activity_callback = make_agent_activity_logger()
+def get_agent(api_key: str, activity_callback=None) -> RepositoryAnalystAgent:
+    if activity_callback is None:
+        activity_callback = make_agent_activity_logger()
     return RepositoryAnalystAgent(
         api_key,
         activity_callback,
         model=st.session_state.get("selected_gemini_model"),
         github_token=github_token,
     )
+
+
+def run_agent_with_live_progress(api_key: str, operation, label: str) -> str:
+    """Run CrewAI in a worker while the Streamlit script updates status and elapsed time."""
+    events = queue.Queue()
+
+    def publish_activity(message: str) -> None:
+        events.put(message)
+
+    started = time.monotonic()
+    latest = "Starting the agent and preparing its tools…"
+    with st.status(label, expanded=True) as status:
+        detail = st.empty()
+        clock = st.empty()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                lambda: operation(get_agent(api_key, publish_activity))
+            )
+            while not future.done():
+                try:
+                    while True:
+                        latest = events.get_nowait()
+                except queue.Empty:
+                    pass
+                elapsed = int(time.monotonic() - started)
+                detail.markdown(f"**Currently:** {latest}")
+                clock.caption(f"Elapsed time: {elapsed // 60:02d}:{elapsed % 60:02d}")
+                time.sleep(0.5)
+
+            # Drain any final tool/retry events before collecting the result.
+            try:
+                while True:
+                    latest = events.get_nowait()
+            except queue.Empty:
+                pass
+            result = future.result()
+            elapsed = int(time.monotonic() - started)
+            detail.markdown(f"**Currently:** Report generation completed.")
+            clock.caption(f"Total time: {elapsed // 60:02d}:{elapsed % 60:02d}")
+            status.update(label=f"Technical report ready · {elapsed // 60:02d}:{elapsed % 60:02d}", state="complete")
+            return result
 
 
 with st.sidebar:
@@ -247,8 +291,11 @@ if analyze_clicked:
         if not gemini_key.strip():
             st.warning("Repository data loaded. Add a Gemini key in the sidebar to generate the AI analysis.")
         else:
-            with st.spinner("RepositoryAnalystAgent is preparing the technical report…"):
-                st.session_state.analysis = get_agent(gemini_key).analyze(repo_url)
+            st.session_state.analysis = run_agent_with_live_progress(
+                gemini_key,
+                lambda analyst: analyst.analyze(repo_url),
+                "RepositoryAnalystAgent is preparing the technical report…",
+            )
         if store.available:
             store.save("streamlit-user", repo_url.strip(), info)
     except Exception as exc:
@@ -294,8 +341,11 @@ if info:
         elif gemini_key.strip():
             if st.button("Generate AI analysis"):
                 try:
-                    with st.spinner("Analyzing…"):
-                        st.session_state.analysis = get_agent(gemini_key).analyze(st.session_state.repo_url)
+                    st.session_state.analysis = run_agent_with_live_progress(
+                        gemini_key,
+                        lambda analyst: analyst.analyze(st.session_state.repo_url),
+                        "RepositoryAnalystAgent is preparing the technical report…",
+                    )
                     st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
@@ -319,10 +369,13 @@ if info:
         else:
             try:
                 with st.chat_message("assistant"):
-                    with st.spinner("RepositoryAnalystAgent is thinking…"):
-                        answer = get_agent(gemini_key).ask(
+                    answer = run_agent_with_live_progress(
+                        gemini_key,
+                        lambda analyst: analyst.ask(
                             st.session_state.repo_url, question, st.session_state.messages[:-1]
-                        )
+                        ),
+                        "RepositoryAnalystAgent is answering your question…",
+                    )
                     st.markdown(answer)
             except Exception as exc:
                 answer = f"Sorry, I couldn't complete that request: {exc}"
