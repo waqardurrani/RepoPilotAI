@@ -147,15 +147,32 @@ with st.sidebar:
             else:
                 st.error(f"Validation failed: {validation_error}")
     st.markdown("---")
-    mongo_uri = st.text_input("MongoDB Atlas URI (optional)", type="password",
-                              value=mongo_default,
-                              help="Optional. Without it, memory stays in this session.")
-    if mongo_uri:
-        store = MongoMemoryStore(mongo_uri)
+    mongo_uri = st.text_input(
+        "MongoDB Atlas standard URI (optional)",
+        type="password",
+        value=mongo_default,
+        help="Use the standard mongodb+srv:// URI from Atlas → Connect → Drivers → Python. Do not use Legacy URI.",
+    )
+    if mongo_uri.strip():
+        with st.spinner("Checking MongoDB Atlas connection…"):
+            store = MongoMemoryStore(mongo_uri)
         if store.available:
-            st.success("MongoDB Atlas connected")
+            st.success("MongoDB Atlas connected · Long-term repository history enabled.")
         else:
             st.warning("MongoDB unavailable; session memory is still active.")
+            st.error(store.error or "Connection could not be established.")
+            with st.expander("MongoDB troubleshooting", expanded=True):
+                st.markdown(
+                    "- **Atlas URI:** use the standard `mongodb+srv://` connection string from "
+                    "**Database → Connect → Drivers → Python**.\n"
+                    "- **Database user:** use a user created under **Security → Database Access**, "
+                    "not your Atlas website login.\n"
+                    "- **Password:** URL-encode reserved characters such as `@`, `:`, `/`, `#`, "
+                    "`?` and `%` in the password.\n"
+                    "- **Network Access:** confirm the Streamlit Cloud app can reach Atlas. "
+                    "For diagnosis only, `0.0.0.0/0` allows all IPv4 sources; this is less secure.\n"
+                    "- **Cluster:** confirm the Atlas cluster is active and not paused."
+                )
     else:
         store = MongoMemoryStore(None)
         st.caption("Long-term memory: off · Session memory: on")
