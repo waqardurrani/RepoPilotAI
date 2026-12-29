@@ -26,13 +26,14 @@ def _is_retryable(exc: Exception) -> bool:
 class RepositoryAnalystAgent:
     """Builds a single CrewAI agent and delegates repository inspection to three real tools."""
 
-    def __init__(self, api_key: str, activity: Callable[[str], None] | None = None, model: str | None = None):
+    def __init__(self, api_key: str, activity: Callable[[str], None] | None = None,
+                 model: str | None = None, github_token: str | None = None):
         if not api_key or not api_key.strip():
             raise ValueError("A Gemini API key is required to ask the analyst.")
         self.api_key = api_key.strip()
         self.selected_model = (model or "gemini-2.5-flash").removeprefix("models/")
         self.activity = activity or (lambda _message: None)
-        self.client = GitHubClient()
+        self.client = GitHubClient(token=github_token)
         self.tools = [
             RepositoryInfoTool(self.client, self.activity),
             LanguageAnalyzerTool(self.client, self.activity),

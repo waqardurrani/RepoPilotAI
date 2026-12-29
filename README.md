@@ -1,6 +1,6 @@
 # RepoPilot AI — GitHub Repository Analyst
 
-RepoPilot AI is a Streamlit chatbot dashboard powered by one CrewAI agent, Gemini, and the unauthenticated GitHub REST API. It inspects public repositories without requiring a GitHub token.
+RepoPilot AI is a Streamlit chatbot dashboard powered by one CrewAI agent, Gemini, and the GitHub REST API. It inspects public repositories without requiring a GitHub token; an optional fine-grained token increases the API rate limit.
 
 ## Features
 
@@ -10,6 +10,7 @@ RepoPilot AI is a Streamlit chatbot dashboard powered by one CrewAI agent, Gemin
 - **RepositoryAnalystAgent:** uses all three tools for an evidence-based report and follow-up Q&A.
 - Session-based short-term conversation memory.
 - Optional MongoDB Atlas repository history.
+- Optional GitHub token authentication, 5-minute in-process API response cache, and clear rate-limit reset messages.
 - Gemini retry/backoff for transient 429/503 failures and model fallback.
 - Streamlit dashboard with repository metrics, language chart, chat and activity log.
 
@@ -52,11 +53,11 @@ Paste a public repository URL, for example `https://github.com/streamlit/streaml
    MongoDB is optional. Alternatively, enter the Gemini key in the app sidebar after launch.
 6. Select **Deploy**. Streamlit installs packages from `requirements.txt`. When deployment finishes, open the generated app URL.
 
-Never commit API keys, MongoDB credentials, or a `.env` file to GitHub. If a credential is accidentally committed, revoke/rotate it immediately.
+In GitHub, create a fine-grained Personal Access Token with access limited to public repositories and read-only **Metadata** and **Contents** permissions. Paste it into the optional GitHub token field in the sidebar, or add it as `GITHUB_TOKEN` in Streamlit secrets. Do not grant write permissions. Never commit API keys, GitHub tokens, MongoDB credentials, or a `.env` file to GitHub. If a credential is accidentally committed, revoke/rotate it immediately.
 
 ## Optional MongoDB Atlas
 
-Create a free Atlas cluster, create a database user, allow network access for Streamlit Community Cloud, and copy the connection string. Add it as `MONGODB_URI` in Streamlit secrets or paste it into the sidebar. The app checks connectivity and stores repository metadata history. If MongoDB is unset or unavailable, the app continues with session-only memory.
+Create a free Atlas cluster, create a database user, and allow network access for Streamlit Community Cloud. In Atlas choose **Database → Connect → Drivers → Python** and copy the standard `mongodb+srv://` URI (not Legacy URI). Use the database user's username/password, not your Atlas website login. URL-encode reserved characters in the password. Add the URI as `MONGODB_URI` in Streamlit secrets or paste it into the sidebar. Streamlit Community Cloud outbound IPs may vary; `0.0.0.0/0` can be used only as a temporary diagnostic allowlist because it permits all IPv4 addresses. The app now displays a sanitized diagnosis when a connection fails. The app checks connectivity and stores repository metadata history. If MongoDB is unset or unavailable, the app continues with session-only memory.
 
 ## Architecture
 
@@ -83,6 +84,6 @@ Streamlit UI (app.py)
 ## Troubleshooting
 
 - **Gemini 429/503:** wait for quota/service recovery; the agent retries and switches model. Check Google AI Studio quota and model access.
-- **GitHub 403:** public unauthenticated rate limit may have been reached.
+- **GitHub 403/429:** add a fine-grained `GITHUB_TOKEN` with read-only public repository access; otherwise wait until the reset time shown in the error. Responses are cached in-process for five minutes to reduce repeated requests.
 - **Repository not found:** confirm the URL and that the repository is public.
 - **Dependency build failure:** use Python 3.12 and redeploy after reviewing the Streamlit build logs.

@@ -38,14 +38,41 @@ for key, default in {
 
 
 def log_activity(message: str) -> None:
-    st.session_state.activity.append({
+    """Log activity from the Streamlit script thread."""
+    if "activity" not in st.session_state:
+        st.session_state["activity"] = []
+    st.session_state["activity"].append({
         "time": datetime.now().strftime("%H:%M:%S"),
         "message": message,
     })
 
 
+def make_agent_activity_logger():
+    """Capture the current activity list before CrewAI starts worker threads.
+
+    CrewAI may execute tools on worker threads where Streamlit's ScriptRunContext
+    is unavailable. The callback therefore appends to this captured list rather
+    than accessing st.session_state from the worker thread.
+    """
+    events = st.session_state["activity"]
+
+    def append_activity(message: str) -> None:
+        events.append({
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "message": message,
+        })
+
+    return append_activity
+
+
 def get_agent(api_key: str) -> RepositoryAnalystAgent:
-    return RepositoryAnalystAgent(api_key, log_activity, model=st.session_state.get("selected_gemini_model"))
+    activity_callback = make_agent_activity_logger()
+    return RepositoryAnalystAgent(
+        api_key,
+        activity_callback,
+        model=st.session_state.get("selected_gemini_model"),
+        github_token=github_token,
+    )
 
 
 with st.sidebar:
@@ -55,10 +82,12 @@ with st.sidebar:
     try:
         secret_gemini_key = st.secrets.get("GEMINI_API_KEY", "")
         secret_mongo_uri = st.secrets.get("MONGODB_URI", "")
+        secret_github_token = st.secrets.get("GITHUB_TOKEN", "")
     except Exception:
-        secret_gemini_key, secret_mongo_uri = "", ""
+        secret_gemini_key, secret_mongo_uri, secret_github_token = "", "", ""
     gemini_default = os.getenv("GEMINI_API_KEY", "") or secret_gemini_key
     mongo_default = os.getenv("MONGODB_URI", "") or secret_mongo_uri
+    github_token_default = os.getenv("GITHUB_TOKEN", "") or secret_github_token
     gemini_key = st.text_input("Gemini API key", type="password", value=gemini_default,
                                help="Used only for this Streamlit session. Never stored in source code.")
 
@@ -146,6 +175,13 @@ with st.sidebar:
                 )
             else:
                 st.error(f"Validation failed: {validation_error}")
+    github_token = st.text_input(
+        "GitHub Personal Access Token (optional)",
+        type="password",
+        value=github_token_default,
+        help="Raises the GitHub REST API limit. Use a fine-grained token with read-only access to public repository metadata and contents. Never commit it.",
+    )
+    st.caption("Without a token, GitHub's unauthenticated API limit is much lower.")
     st.markdown("---")
     mongo_uri = st.text_input(
         "MongoDB Atlas standard URI (optional)",
@@ -177,7 +213,7 @@ with st.sidebar:
         store = MongoMemoryStore(None)
         st.caption("Long-term memory: off · Session memory: on")
     st.markdown("---")
-    st.caption("Public repositories only · GitHub API requires no token for this app")
+    st.caption("Public repositories only · GitHub token is optional but recommended for higher API limits")
 
 
 st.title("Repository intelligence, at a glance.")
@@ -195,7 +231,7 @@ if analyze_clicked:
     st.session_state.last_error = None
     try:
         owner, repo = GitHubClient.parse_repo_url(repo_url)
-        client = GitHubClient()
+        client = GitHubClient(token=github_token)
         log_activity(f"repository_info → GET /repos/{owner}/{repo}")
         info = client.repository_info(owner, repo)
         log_activity(f"language_analyzer → GET /repos/{owner}/{repo}/languages")
