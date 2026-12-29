@@ -1,0 +1,230 @@
+"""RepoPilot AI — Streamlit GitHub repository analyst."""
+from __future__ import annotations
+
+import os
+import re
+from datetime import datetime, timezone
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from agent import RepositoryAnalystAgent
+from github_client import GitHubClient
+from memory_store import MongoMemoryStore
+
+
+st.set_page_config(page_title="RepoPilot AI", page_icon="🐙", layout="wide")
+st.markdown("""
+<style>
+.stApp {background: #0d1117; color: #e6edf3;}
+[data-testid="stSidebar"] {background: #161b22;}
+.block-container {padding-top: 1.7rem; max-width: 1450px;}
+div[data-testid="stMetric"] {background:#161b22;border:1px solid #30363d;padding:14px;border-radius:12px;}
+.stButton button {border-radius:8px;font-weight:600;}
+.repo-card {background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;}
+.muted {color:#8b949e;}
+</style>
+""", unsafe_allow_html=True)
+
+for key, default in {
+    "messages": [], "activity": [], "analysis": None, "repo_info": None,
+    "languages": {}, "repo_url": "", "readme": "", "last_error": None,
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+
+def log_activity(message: str) -> None:
+    st.session_state.activity.append({
+        "time": datetime.now().strftime("%H:%M:%S"),
+        "message": message,
+    })
+
+
+def get_agent(api_key: str) -> RepositoryAnalystAgent:
+    return RepositoryAnalystAgent(api_key, log_activity)
+
+
+with st.sidebar:
+    st.markdown("## 🐙 RepoPilot AI")
+    st.caption("Your AI-powered GitHub repository analyst")
+    st.markdown("---")
+    try:
+        secret_gemini_key = st.secrets.get("GEMINI_API_KEY", "")
+        secret_mongo_uri = st.secrets.get("MONGODB_URI", "")
+    except Exception:
+        secret_gemini_key, secret_mongo_uri = "", ""
+    gemini_default = os.getenv("GEMINI_API_KEY", "") or secret_gemini_key
+    mongo_default = os.getenv("MONGODB_URI", "") or secret_mongo_uri
+    gemini_key = st.text_input("Gemini API key", type="password", value=gemini_default,
+                               help="Used only for this Streamlit session. Never stored in source code.")
+    if st.button("Validate Gemini key", use_container_width=True):
+        if not gemini_key.strip():
+            st.error("Enter a Gemini API key first.")
+        else:
+            try:
+                from google import genai
+                client = genai.Client(api_key=gemini_key.strip())
+                client.models.generate_content(model="gemini-2.0-flash", contents="Reply with OK.")
+                st.success("Gemini key validated.")
+            except Exception as exc:
+                st.error(f"Validation failed: {exc}")
+    st.markdown("---")
+    mongo_uri = st.text_input("MongoDB Atlas URI (optional)", type="password",
+                              value=mongo_default,
+                              help="Optional. Without it, memory stays in this session.")
+    if mongo_uri:
+        store = MongoMemoryStore(mongo_uri)
+        if store.available:
+            st.success("MongoDB Atlas connected")
+        else:
+            st.warning("MongoDB unavailable; session memory is still active.")
+    else:
+        store = MongoMemoryStore(None)
+        st.caption("Long-term memory: off · Session memory: on")
+    st.markdown("---")
+    st.caption("Public repositories only · GitHub API requires no token for this app")
+
+
+st.title("Repository intelligence, at a glance.")
+st.markdown("<p class='muted'>Inspect a public GitHub repository, understand its stack, and ask technical follow-up questions.</p>", unsafe_allow_html=True)
+
+url_col, action_col = st.columns([5, 1.25], vertical_alignment="bottom")
+with url_col:
+    repo_url = st.text_input("GitHub repository URL", placeholder="https://github.com/owner/repository",
+                             value=st.session_state.repo_url, label_visibility="visible")
+with action_col:
+    analyze_clicked = st.button("Analyze repository", type="primary", use_container_width=True)
+
+if analyze_clicked:
+    st.session_state.activity = []
+    st.session_state.last_error = None
+    try:
+        owner, repo = GitHubClient.parse_repo_url(repo_url)
+        client = GitHubClient()
+        log_activity(f"repository_info → GET /repos/{owner}/{repo}")
+        info = client.repository_info(owner, repo)
+        log_activity(f"language_analyzer → GET /repos/{owner}/{repo}/languages")
+        languages = client.languages(owner, repo)
+        log_activity(f"readme_reader → GET /repos/{owner}/{repo}/readme")
+        readme = client.readme(owner, repo)
+        st.session_state.repo_url = repo_url.strip()
+        st.session_state.repo_info = info
+        st.session_state.languages = languages
+        st.session_state.readme = readme
+        st.session_state.analysis = None
+        st.session_state.messages = []
+        if not gemini_key.strip():
+            st.warning("Repository data loaded. Add a Gemini key in the sidebar to generate the AI analysis.")
+        else:
+            with st.spinner("RepositoryAnalystAgent is preparing the technical report…"):
+                st.session_state.analysis = get_agent(gemini_key).analyze(repo_url)
+        if store.available:
+            store.save("streamlit-user", repo_url.strip(), info)
+    except Exception as exc:
+        st.session_state.last_error = str(exc)
+
+if st.session_state.last_error:
+    st.error(st.session_state.last_error)
+
+info = st.session_state.repo_info
+if info:
+    st.markdown(f"### [{info['name']}]({info['url']})")
+    st.caption(info["description"])
+    metrics = st.columns(4)
+    metrics[0].metric("⭐ Stars", f"{info['stars']:,}")
+    metrics[1].metric("⑂ Forks", f"{info['forks']:,}")
+    metrics[2].metric("◉ Open issues", f"{info['open_issues']:,}")
+    metrics[3].metric("Owner", info["owner"])
+
+    left, right = st.columns([1.05, 1.4], gap="large")
+    with left:
+        st.markdown("### Language breakdown")
+        if st.session_state.languages:
+            df = pd.DataFrame([
+                {"Language": name, "Bytes": count}
+                for name, count in st.session_state.languages.items()
+            ]).sort_values("Bytes", ascending=False)
+            fig = px.pie(df, names="Language", values="Bytes", hole=0.52,
+                         template="plotly_dark")
+            fig.update_layout(margin=dict(t=10, b=10, l=10, r=10), paper_bgcolor="rgba(0,0,0,0)")
+            st.plotly_chart(fig, use_container_width=True)
+            total = int(df["Bytes"].sum())
+            st.dataframe(pd.DataFrame({
+                "Language": df["Language"],
+                "Approx. share": [f"{v / total:.1%}" if total else "0%" for v in df["Bytes"]]
+            }), hide_index=True, use_container_width=True)
+            st.caption("Based on GitHub's language byte counts; not a line-of-code measurement.")
+        else:
+            st.info("No language data returned.")
+    with right:
+        st.markdown("### AI technical analysis")
+        if st.session_state.analysis:
+            st.markdown(st.session_state.analysis)
+        elif gemini_key.strip():
+            if st.button("Generate AI analysis"):
+                try:
+                    with st.spinner("Analyzing…"):
+                        st.session_state.analysis = get_agent(gemini_key).analyze(st.session_state.repo_url)
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+        else:
+            st.info("Add a Gemini API key in the sidebar to generate an AI report.")
+        with st.expander("README source", expanded=False):
+            st.markdown(st.session_state.readme[:12000] or "No README available.")
+
+    st.markdown("---")
+    st.markdown("### Ask about this repository")
+    for item in st.session_state.messages:
+        with st.chat_message(item["role"]):
+            st.markdown(item["content"])
+    question = st.chat_input("Ask about architecture, setup, code organization, or trade-offs…")
+    if question:
+        st.session_state.messages.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.markdown(question)
+        if not gemini_key.strip():
+            answer = "Add your Gemini API key in the sidebar to enable AI follow-up questions."
+        else:
+            try:
+                with st.chat_message("assistant"):
+                    with st.spinner("RepositoryAnalystAgent is thinking…"):
+                        answer = get_agent(gemini_key).ask(
+                            st.session_state.repo_url, question, st.session_state.messages[:-1]
+                        )
+                    st.markdown(answer)
+            except Exception as exc:
+                answer = f"Sorry, I couldn't complete that request: {exc}"
+        st.session_state.messages.append({"role": "assistant", "content": answer})
+        if not gemini_key.strip():
+            with st.chat_message("assistant"):
+                st.markdown(answer)
+
+else:
+    st.markdown("""
+    <div class="repo-card">
+      <h3>Start with a public repository</h3>
+      <p class="muted">Enter a GitHub URL above to retrieve live repository metadata, language statistics, and README documentation.</p>
+      <p>🧭 Repository overview &nbsp; · &nbsp; 📊 Language mix &nbsp; · &nbsp; 💬 Technical Q&amp;A</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+with st.expander("Agent activity", expanded=bool(st.session_state.activity)):
+    if st.session_state.activity:
+        for event in reversed(st.session_state.activity[-30:]):
+            st.markdown(f"`{event['time']}` · {event['message']}")
+    else:
+        st.caption("Tool executions and model retries will appear here.")
+
+button_col1, button_col2 = st.columns(2)
+with button_col1:
+    if st.button("＋ New chat", use_container_width=True):
+        st.session_state.messages = []
+        st.rerun()
+with button_col2:
+    if st.button("Clear analysis", use_container_width=True):
+        for key in ("analysis", "repo_info", "languages", "readme", "messages", "activity", "repo_url", "last_error"):
+            st.session_state[key] = [] if key in ("messages", "activity") else ({} if key == "languages" else (None if key in ("analysis", "repo_info", "last_error") else ""))
+        st.rerun()
