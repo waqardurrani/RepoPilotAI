@@ -93,7 +93,7 @@ class MongoMemoryStore:
         return self.collection is not None
 
     def save(self, user_key: str, repository_url: str, info: dict[str, Any]) -> None:
-        if not self.collection:
+        if self.collection is None:
             return
         try:
             self.collection.insert_one({
@@ -107,7 +107,7 @@ class MongoMemoryStore:
             self.error_detail = type(exc).__name__
 
     def recent(self, user_key: str, limit: int = 10) -> list[dict[str, Any]]:
-        if not self.collection:
+        if self.collection is None:
             return []
         try:
             cursor = self.collection.find(
