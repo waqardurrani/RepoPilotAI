@@ -25,7 +25,7 @@ class RepositoryAnalystAgent:
         if not api_key or not api_key.strip():
             raise ValueError("A Gemini API key is required to ask the analyst.")
         self.api_key = api_key.strip()
-        self.selected_model = (model or "gemini-3.5-flash-lite").strip().removeprefix("models/").removeprefix("gemini/")
+        self.selected_model = (model or "").strip().removeprefix("models/").removeprefix("gemini/")
         if not self.selected_model:
             raise ValueError("Select a Gemini model in the sidebar before running the analyst.")
         self.activity = activity or (lambda _message: None)

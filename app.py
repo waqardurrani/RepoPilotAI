@@ -67,14 +67,24 @@ def make_agent_activity_logger():
     return append_activity
 
 
-def get_agent(api_key: str, activity_callback=None) -> RepositoryAnalystAgent:
+def get_agent(
+    api_key: str,
+    activity_callback=None,
+    selected_model: str | None = None,
+    selected_github_token: str | None = None,
+) -> RepositoryAnalystAgent:
+    """Construct the agent using values captured on Streamlit's script thread."""
     if activity_callback is None:
         activity_callback = make_agent_activity_logger()
+    if not selected_model:
+        raise ValueError(
+            "No Gemini model was selected. Choose a model in the sidebar and retry."
+        )
     return RepositoryAnalystAgent(
         api_key,
         activity_callback,
-        model=st.session_state.get("selected_gemini_model"),
-        github_token=github_token,
+        model=selected_model,
+        github_token=selected_github_token,
     )
 
 
@@ -85,14 +95,27 @@ def run_agent_with_live_progress(api_key: str, operation, label: str) -> str:
     def publish_activity(message: str) -> None:
         events.put(message)
 
+    # Read Streamlit state BEFORE starting the worker. Accessing
+    # st.session_state from the worker can lose the selected dropdown value
+    # and accidentally trigger a model default.
+    selected_model = st.session_state.get("selected_gemini_model")
+    selected_github_token = github_token
+
     started = time.monotonic()
-    latest = "Starting the agent and preparing its tools…"
+    latest = f"Preparing CrewAI with selected Gemini model: {selected_model or '(none)'}"
     with st.status(label, expanded=True) as status:
         detail = st.empty()
         clock = st.empty()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
-                lambda: operation(get_agent(api_key, publish_activity))
+                lambda: operation(
+                    get_agent(
+                        api_key,
+                        publish_activity,
+                        selected_model=selected_model,
+                        selected_github_token=selected_github_token,
+                    )
+                )
             )
             while not future.done():
                 try:
