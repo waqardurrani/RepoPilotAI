@@ -66,7 +66,7 @@ with st.sidebar:
             try:
                 from google import genai
                 client = genai.Client(api_key=gemini_key.strip())
-                client.models.generate_content(model="gemini-2.0-flash", contents="Reply with OK.")
+                client.models.generate_content(model="gemini-3.8-flash", contents="Reply with OK.")
                 st.success("Gemini key validated.")
             except Exception as exc:
                 st.error(f"Validation failed: {exc}")
