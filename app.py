@@ -147,7 +147,8 @@ with st.sidebar:
                     model_name = str(getattr(model_info, "name", "") or "")
                     actions = getattr(model_info, "supported_actions", None) or []
                     short_name = model_name.removeprefix("models/")
-                    if short_name.startswith("gemini-") and (
+                    retired_models = {"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"}
+                    if short_name.startswith("gemini-") and short_name not in retired_models and (
                         not actions or "generateContent" in actions
                     ):
                         discovered.append(short_name)
@@ -159,11 +160,9 @@ with st.sidebar:
             except Exception as exc:
                 st.error(f"Could not load models: {exc}")
 
-    default_models = [
-        "gemini-3.8-flash",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-    ]
+    # Keep the fallback list conservative. Google may still list retired models
+    # for some API keys, so the recommended current model is the safe default.
+    default_models = ["gemini-3.5-flash-lite"]
     model_options = st.session_state.available_gemini_models or default_models
     preferred_model = st.session_state.get("selected_gemini_model", model_options[0])
     if preferred_model not in model_options:

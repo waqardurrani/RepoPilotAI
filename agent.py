@@ -12,12 +12,6 @@ from github_client import GitHubClient
 from tools import LanguageAnalyzerTool, READMEReaderTool, RepositoryInfoTool
 
 
-GEMINI_MODELS = (
-    "gemini/gemini-2.5-flash",
-    "gemini/gemini-2.0-flash",
-)
-
-
 def _is_retryable(exc: Exception) -> bool:
     message = str(exc).lower()
     return any(token in message for token in ("503", "429", "resource_exhausted", "unavailable", "rate limit", "overloaded"))
@@ -31,7 +25,9 @@ class RepositoryAnalystAgent:
         if not api_key or not api_key.strip():
             raise ValueError("A Gemini API key is required to ask the analyst.")
         self.api_key = api_key.strip()
-        self.selected_model = (model or "gemini-2.5-flash").removeprefix("models/")
+        self.selected_model = (model or "gemini-3.5-flash-lite").strip().removeprefix("models/").removeprefix("gemini/")
+        if not self.selected_model:
+            raise ValueError("Select a Gemini model in the sidebar before running the analyst.")
         self.activity = activity or (lambda _message: None)
         self.client = GitHubClient(token=github_token)
         self.tools = [
@@ -65,43 +61,53 @@ class RepositoryAnalystAgent:
         return self._run_with_fallback(prompt)
 
     def _run_with_fallback(self, prompt: str) -> str:
+        """Run CrewAI with exactly the model selected in the Streamlit sidebar.
+
+        Retry transient service/quota failures, but never silently switch models:
+        the sidebar selection is the single source of truth.
+        """
         last_error: Exception | None = None
-        model_candidates = [self.selected_model] + [m.removeprefix("gemini/") for m in GEMINI_MODELS if m.removeprefix("gemini/") != self.selected_model]
-        for model in model_candidates:
-            for attempt in range(3):
-                try:
-                    self.activity(f"Starting RepositoryAnalystAgent with {model} (attempt {attempt + 1}/3)")
-                    llm = LLM(
-                        model=f"gemini/{model}",
-                        api_key=self.api_key,
-                        temperature=0.2,
-                        max_tokens=4096,
-                    )
-                    analyst = Agent(
-                        role="GitHub Repository Analyst",
-                        goal="Inspect public GitHub repositories and answer technical questions with verifiable evidence.",
-                        backstory="You are a careful senior software engineer and open-source maintainer.",
-                        tools=self.tools,
-                        llm=llm,
-                        verbose=False,
-                        allow_delegation=False,
-                    )
-                    task = Task(
-                        description=prompt,
-                        expected_output="A clear, structured, evidence-based technical answer in Markdown.",
-                        agent=analyst,
-                    )
-                    crew = Crew(agents=[analyst], tasks=[task], process=Process.sequential, verbose=False)
-                    result = crew.kickoff()
-                    return str(getattr(result, "raw", result))
-                except Exception as exc:
-                    last_error = exc
-                    if not _is_retryable(exc):
-                        raise RuntimeError(f"Gemini/CrewAI request failed: {exc}") from exc
-                    if attempt < 2:
-                        delay = min(2 ** attempt + random.random(), 8)
-                        self.activity(f"Gemini temporarily unavailable; retrying in {delay:.1f}s")
-                        time.sleep(delay)
-                    else:
-                        self.activity(f"{model} exhausted retries; trying supported fallback.")
-        raise RuntimeError(f"Gemini models unavailable after retries: {last_error}") from last_error
+        model = self.selected_model
+        for attempt in range(3):
+            try:
+                self.activity(
+                    f"Starting RepositoryAnalystAgent with selected model {model} "
+                    f"(attempt {attempt + 1}/3)"
+                )
+                llm = LLM(
+                    model=f"gemini/{model}",
+                    api_key=self.api_key,
+                    temperature=0.2,
+                    max_tokens=4096,
+                )
+                analyst = Agent(
+                    role="GitHub Repository Analyst",
+                    goal="Inspect public GitHub repositories and answer technical questions with verifiable evidence.",
+                    backstory="You are a careful senior software engineer and open-source maintainer.",
+                    tools=self.tools,
+                    llm=llm,
+                    verbose=False,
+                    allow_delegation=False,
+                )
+                task = Task(
+                    description=prompt,
+                    expected_output="A clear, structured, evidence-based technical answer in Markdown.",
+                    agent=analyst,
+                )
+                crew = Crew(agents=[analyst], tasks=[task], process=Process.sequential, verbose=False)
+                result = crew.kickoff()
+                return str(getattr(result, "raw", result))
+            except Exception as exc:
+                last_error = exc
+                if not _is_retryable(exc) or attempt == 2:
+                    raise RuntimeError(
+                        f"Gemini/CrewAI request failed using the selected model "
+                        f"'{model}': {exc}. Choose a currently available model in the sidebar, "
+                        "then retry."
+                    ) from exc
+                delay = min(2 ** attempt + random.random(), 8)
+                self.activity(f"Gemini temporarily unavailable; retrying selected model in {delay:.1f}s")
+                time.sleep(delay)
+        raise RuntimeError(
+            f"Selected Gemini model '{model}' failed after retries: {last_error}"
+        ) from last_error
