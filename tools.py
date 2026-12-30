@@ -1,80 +1,83 @@
-"""CrewAI tools backed by the public GitHub REST API."""
+"""CrewAI-compatible GitHub repository tools."""
 from __future__ import annotations
 
-import json
-from typing import Any, Callable, Type
+import queue
+from typing import Any, Type
 
+from pydantic import BaseModel, Field, PrivateAttr
 from crewai.tools import BaseTool
-from pydantic import BaseModel, Field
 
-from github_client import GitHubClient
-
-
-class RepoInput(BaseModel):
-    repository_url: str = Field(..., description="Public GitHub repository URL")
+from github_client import GitHubClient, parse_repository_url
 
 
-class RepositoryInfoTool(BaseTool):
-    name: str = "repository_info"
-    description: str = "Fetch repository name, description, stars, forks, open issues, owner and metadata from GitHub."
-    args_schema: Type[BaseModel] = RepoInput
-    client: Any = None
-    activity: Any = None
-
-    def __init__(self, client: GitHubClient | None = None, activity: Callable[[str], None] | None = None):
-        super().__init__(client=client or GitHubClient(), activity=activity)
-
-    def _run(self, repository_url: str) -> str:
-        owner, repo = self.client.parse_repo_url(repository_url)
-        if self.activity:
-            self.activity(f"repository_info → GET /repos/{owner}/{repo}")
-        return json.dumps(self.client.repository_info(owner, repo), ensure_ascii=False)
+class RepositoryURLInput(BaseModel):
+    repository_url: str = Field(..., description="Canonical or standard GitHub repository URL, e.g. https://github.com/owner/repo")
 
 
-class LanguageAnalyzerTool(BaseTool):
-    name: str = "language_analyzer"
-    description: str = "Retrieve programming languages and their byte counts from GitHub. Explain relative usage."
-    args_schema: Type[BaseModel] = RepoInput
-    client: Any = None
-    activity: Any = None
+class _GitHubTool(BaseTool):
+    client: Any = Field(exclude=True)
+    activity_queue: Any = Field(default=None, exclude=True)
 
-    def __init__(self, client: GitHubClient | None = None, activity: Callable[[str], None] | None = None):
-        super().__init__(client=client or GitHubClient(), activity=activity)
+    def _emit(self, event: str, detail: str, status: str = "info") -> None:
+        if self.activity_queue is not None:
+            self.activity_queue.put({"type": "activity", "event": event, "detail": detail, "status": status})
+
+    def _target(self, repository_url: str) -> tuple[str, str]:
+        owner, repo, _ = parse_repository_url(repository_url)
+        return owner, repo
+
+
+class RepositoryInfoTool(_GitHubTool):
+    name: str = "Repository Info Tool"
+    description: str = "Fetch repository metadata from the GitHub REST API: owner, description, stars, forks, open issues, branch, dates and URL."
+    args_schema: Type[BaseModel] = RepositoryURLInput
 
     def _run(self, repository_url: str) -> str:
-        owner, repo = self.client.parse_repo_url(repository_url)
-        if self.activity:
-            self.activity(f"language_analyzer → GET /repos/{owner}/{repo}/languages")
-        values = self.client.languages(owner, repo)
-        total = sum(values.values())
-        result = {
-            "bytes_by_language": values,
-            "percent_by_language": {
-                key: round(value / total * 100, 2) if total else 0
-                for key, value in values.items()
-            },
-            "note": "GitHub language byte counts are an approximation, not a source-file count.",
-        }
-        return json.dumps(result, ensure_ascii=False)
+        self._emit("tool_started", "Fetching repository metadata with Repository Info Tool.", "running")
+        try:
+            owner, repo = self._target(repository_url)
+            result = self.client.repository_info(owner, repo)
+            self._emit("tool_completed", "Repository Info Tool completed successfully.", "success")
+            return str(result)
+        except Exception as exc:
+            self._emit("tool_failed", f"Repository Info Tool failed: {exc}", "error")
+            raise
 
 
-class ReadmeInput(RepoInput):
-    max_characters: int = Field(12000, ge=1000, le=30000, description="Maximum README characters returned")
+class LanguageAnalyzerTool(_GitHubTool):
+    name: str = "Language Analyzer Tool"
+    description: str = "Retrieve GitHub language byte statistics and calculate each language's percentage and the dominant language."
+    args_schema: Type[BaseModel] = RepositoryURLInput
+
+    def _run(self, repository_url: str) -> str:
+        self._emit("tool_started", "Retrieving programming language statistics.", "running")
+        try:
+            owner, repo = self._target(repository_url)
+            result = self.client.languages(owner, repo)
+            self._emit("tool_completed", "Language Analyzer Tool completed successfully.", "success")
+            return str(result)
+        except Exception as exc:
+            self._emit("tool_failed", f"Language Analyzer Tool failed: {exc}", "error")
+            raise
 
 
-class READMEReaderTool(BaseTool):
-    name: str = "readme_reader"
-    description: str = "Fetch and decode the repository README markdown from GitHub for documentation analysis."
-    args_schema: Type[BaseModel] = ReadmeInput
-    client: Any = None
-    activity: Any = None
+class ReadmeReaderTool(_GitHubTool):
+    name: str = "README Reader Tool"
+    description: str = "Retrieve and decode the repository README using GitHub's dedicated REST API endpoint."
+    args_schema: Type[BaseModel] = RepositoryURLInput
 
-    def __init__(self, client: GitHubClient | None = None, activity: Callable[[str], None] | None = None):
-        super().__init__(client=client or GitHubClient(), activity=activity)
-
-    def _run(self, repository_url: str, max_characters: int = 12000) -> str:
-        owner, repo = self.client.parse_repo_url(repository_url)
-        if self.activity:
-            self.activity(f"readme_reader → GET /repos/{owner}/{repo}/readme")
-        content = self.client.readme(owner, repo)
-        return content[:max_characters]
+    def _run(self, repository_url: str) -> str:
+        self._emit("tool_started", "Retrieving repository README.", "running")
+        try:
+            owner, repo = self._target(repository_url)
+            result = self.client.readme(owner, repo)
+            self._emit("tool_completed", "README Reader Tool completed successfully.", "success")
+            return str(result)
+        except Exception as exc:
+            # A missing README is a legitimate repository condition; explain it to the agent.
+            from github_client import GitHubAPIError
+            if isinstance(exc, GitHubAPIError) and exc.status_code == 404:
+                self._emit("tool_completed", "README endpoint returned 404; repository has no accessible README.", "warning")
+                return "No README is available for this repository. Do not infer documentation content."
+            self._emit("tool_failed", f"README Reader Tool failed: {exc}", "error")
+            raise

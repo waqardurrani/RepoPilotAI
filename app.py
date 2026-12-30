@@ -1,434 +1,307 @@
-"""RepoPilot AI — Streamlit GitHub repository analyst."""
+"""RepoPilot AI — Streamlit GitHub repository analyst dashboard."""
 from __future__ import annotations
 
+import logging
 import os
-import re
-import time
 import queue
-import concurrent.futures
+import threading
+import time
+import uuid
 from datetime import datetime, timezone
 
-import pandas as pd
-import plotly.express as px
 import streamlit as st
+from google import genai
+from google.genai import errors as genai_errors
 
 from agent import RepositoryAnalystAgent
-from github_client import GitHubClient
-from memory_store import MongoMemoryStore
+from github_client import GitHubAPIError, GitHubClient, parse_repository_url
+from memory_store import MemoryStore
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("repopilot")
+
+st.set_page_config(page_title="RepoPilot AI", page_icon="🧭", layout="wide")
 
 
-st.set_page_config(page_title="RepoPilot AI", page_icon="🐙", layout="wide")
-st.markdown("""
-<style>
-.stApp {background: #0d1117; color: #e6edf3;}
-[data-testid="stSidebar"] {background: #161b22;}
-.block-container {padding-top: 1.7rem; max-width: 1450px;}
-div[data-testid="stMetric"] {background:#161b22;border:1px solid #30363d;padding:14px;border-radius:12px;}
-.stButton button {border-radius:8px;font-weight:600;}
-.repo-card {background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;}
-.muted {color:#8b949e;}
-</style>
-""", unsafe_allow_html=True)
-
-for key, default in {
-    "messages": [], "activity": [], "analysis": None, "repo_info": None,
-    "languages": {}, "repo_url": "", "readme": "", "last_error": None,
-    "available_gemini_models": [],
-}.items():
-    if key not in st.session_state:
-        st.session_state[key] = default
-
-
-def log_activity(message: str) -> None:
-    """Log activity from the Streamlit script thread."""
-    if "activity" not in st.session_state:
-        st.session_state["activity"] = []
-    st.session_state["activity"].append({
-        "time": datetime.now().strftime("%H:%M:%S"),
-        "message": message,
-    })
-
-
-def make_agent_activity_logger():
-    """Capture the current activity list before CrewAI starts worker threads.
-
-    CrewAI may execute tools on worker threads where Streamlit's ScriptRunContext
-    is unavailable. The callback therefore appends to this captured list rather
-    than accessing st.session_state from the worker thread.
-    """
-    events = st.session_state["activity"]
-
-    def append_activity(message: str) -> None:
-        events.append({
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "message": message,
-        })
-
-    return append_activity
-
-
-def get_agent(
-    api_key: str,
-    activity_callback=None,
-    selected_model: str | None = None,
-    selected_github_token: str | None = None,
-) -> RepositoryAnalystAgent:
-    """Construct the agent using values captured on Streamlit's script thread."""
-    if activity_callback is None:
-        activity_callback = make_agent_activity_logger()
-    if not selected_model:
-        raise ValueError(
-            "No Gemini model was selected. Choose a model in the sidebar and retry."
-        )
-    return RepositoryAnalystAgent(
-        api_key,
-        activity_callback,
-        model=selected_model,
-        github_token=selected_github_token,
-    )
-
-
-def run_agent_with_live_progress(api_key: str, operation, label: str) -> str:
-    """Run CrewAI in a worker while the Streamlit script updates status and elapsed time."""
-    events = queue.Queue()
-
-    def publish_activity(message: str) -> None:
-        events.put(message)
-
-    # Read Streamlit state BEFORE starting the worker. Accessing
-    # st.session_state from the worker can lose the selected dropdown value
-    # and accidentally trigger a model default.
-    selected_model = st.session_state.get("selected_gemini_model")
-    selected_github_token = github_token
-
-    started = time.monotonic()
-    latest = f"Preparing CrewAI with selected Gemini model: {selected_model or '(none)'}"
-    with st.status(label, expanded=True) as status:
-        detail = st.empty()
-        clock = st.empty()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(
-                lambda: operation(
-                    get_agent(
-                        api_key,
-                        publish_activity,
-                        selected_model=selected_model,
-                        selected_github_token=selected_github_token,
-                    )
-                )
-            )
-            while not future.done():
-                try:
-                    while True:
-                        latest = events.get_nowait()
-                except queue.Empty:
-                    pass
-                elapsed = int(time.monotonic() - started)
-                detail.markdown(f"**Currently:** {latest}")
-                clock.caption(f"Elapsed time: {elapsed // 60:02d}:{elapsed % 60:02d}")
-                time.sleep(0.5)
-
-            # Drain any final tool/retry events before collecting the result.
-            try:
-                while True:
-                    latest = events.get_nowait()
-            except queue.Empty:
-                pass
-            result = future.result()
-            elapsed = int(time.monotonic() - started)
-            detail.markdown(f"**Currently:** Report generation completed.")
-            clock.caption(f"Total time: {elapsed // 60:02d}:{elapsed % 60:02d}")
-            status.update(label=f"Technical report ready · {elapsed // 60:02d}:{elapsed % 60:02d}", state="complete")
-            return result
-
-
-with st.sidebar:
-    st.markdown("## 🐙 RepoPilot AI")
-    st.caption("Your AI-powered GitHub repository analyst")
-    st.markdown("---")
+def secret_value(name: str, default: str = "") -> str:
     try:
-        secret_gemini_key = st.secrets.get("GEMINI_API_KEY", "")
-        secret_mongo_uri = st.secrets.get("MONGODB_URI", "")
-        secret_github_token = st.secrets.get("GITHUB_TOKEN", "")
+        return str(st.secrets.get(name, default) or default)
     except Exception:
-        secret_gemini_key, secret_mongo_uri, secret_github_token = "", "", ""
-    gemini_default = os.getenv("GEMINI_API_KEY", "") or secret_gemini_key
-    mongo_default = os.getenv("MONGODB_URI", "") or secret_mongo_uri
-    github_token_default = os.getenv("GITHUB_TOKEN", "") or secret_github_token
-    gemini_key = st.text_input("Gemini API key", type="password", value=gemini_default,
-                               help="Used only for this Streamlit session. Never stored in source code.")
-
-    if st.button("Load available Gemini models", use_container_width=True):
-        if not gemini_key.strip():
-            st.warning("Enter your Gemini API key before loading models.")
-        else:
-            try:
-                from google import genai
-                model_client = genai.Client(api_key=gemini_key.strip())
-                discovered = []
-                for model_info in model_client.models.list():
-                    model_name = str(getattr(model_info, "name", "") or "")
-                    actions = getattr(model_info, "supported_actions", None) or []
-                    short_name = model_name.removeprefix("models/")
-                    retired_models = {"gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"}
-                    if short_name.startswith("gemini-") and short_name not in retired_models and (
-                        not actions or "generateContent" in actions
-                    ):
-                        discovered.append(short_name)
-                st.session_state.available_gemini_models = sorted(set(discovered))
-                if discovered:
-                    st.success(f"Loaded {len(discovered)} Gemini models available to this API key.")
-                else:
-                    st.warning("No Gemini models supporting content generation were returned for this key.")
-            except Exception as exc:
-                st.error(f"Could not load models: {exc}")
-
-    # Keep the fallback list conservative. Google may still list retired models
-    # for some API keys, so the recommended current model is the safe default.
-    default_models = ["gemini-3.5-flash-lite"]
-    model_options = st.session_state.available_gemini_models or default_models
-    preferred_model = st.session_state.get("selected_gemini_model", model_options[0])
-    if preferred_model not in model_options:
-        preferred_model = model_options[0]
-    selected_gemini_model = st.selectbox(
-        "Gemini model",
-        options=model_options,
-        index=model_options.index(preferred_model),
-        help="Load available models to populate this list from Google's API for your key."
-    )
-    st.session_state.selected_gemini_model = selected_gemini_model
-
-    if st.button("Validate Gemini key", use_container_width=True):
-        if not gemini_key.strip():
-            st.error("Enter a Gemini API key first.")
-        else:
-            from google import genai
-            client = genai.Client(api_key=gemini_key.strip())
-            validation_model = selected_gemini_model
-            validation_error = None
-            for attempt in range(4):
-                try:
-                    client.models.generate_content(
-                        model=validation_model,
-                        contents="Reply with OK.",
-                    )
-                    validation_error = None
-                    break
-                except Exception as exc:
-                    validation_error = exc
-                    error_text = str(exc).lower()
-                    is_temporary = any(
-                        marker in error_text
-                        for marker in ("503", "unavailable", "429", "resource_exhausted", "rate limit")
-                    )
-                    if not is_temporary or attempt == 3:
-                        break
-                    delay = 2 ** attempt
-                    st.info(f"Gemini is temporarily busy. Retrying validation in {delay} seconds…")
-                    time.sleep(delay)
-
-            if validation_error is None:
-                st.success(f"Gemini key validated with {validation_model}.")
-            elif any(marker in str(validation_error).lower() for marker in ("503", "unavailable")):
-                st.warning(
-                    "Gemini is temporarily overloaded (503). Your key has not been confirmed invalid. "
-                    "Please wait a little and validate again."
-                )
-            elif any(marker in str(validation_error).lower() for marker in ("429", "resource_exhausted", "rate limit")):
-                st.warning(
-                    "Gemini rate limit or quota reached (429). Your key has not been confirmed invalid. "
-                    "Check your Google AI Studio quota and try again later."
-                )
-            else:
-                st.error(f"Validation failed: {validation_error}")
-    github_token = st.text_input(
-        "GitHub Personal Access Token (optional)",
-        type="password",
-        value=github_token_default,
-        help="Raises the GitHub REST API limit. Use a fine-grained token with read-only access to public repository metadata and contents. Never commit it.",
-    )
-    st.caption("Without a token, GitHub's unauthenticated API limit is much lower.")
-    st.markdown("---")
-    mongo_uri = st.text_input(
-        "MongoDB Atlas standard URI (optional)",
-        type="password",
-        value=mongo_default,
-        help="Use the standard mongodb+srv:// URI from Atlas → Connect → Drivers → Python. Do not use Legacy URI.",
-    )
-    if mongo_uri.strip():
-        with st.spinner("Checking MongoDB Atlas connection…"):
-            store = MongoMemoryStore(mongo_uri)
-        if store.available:
-            st.success("MongoDB Atlas connected · Long-term repository history enabled.")
-        else:
-            st.warning("MongoDB unavailable; session memory is still active.")
-            st.error(store.error or "Connection could not be established.")
-            with st.expander("MongoDB troubleshooting", expanded=True):
-                st.markdown(
-                    "- **Atlas URI:** use the standard `mongodb+srv://` connection string from "
-                    "**Database → Connect → Drivers → Python**.\n"
-                    "- **Database user:** use a user created under **Security → Database Access**, "
-                    "not your Atlas website login.\n"
-                    "- **Password:** URL-encode reserved characters such as `@`, `:`, `/`, `#`, "
-                    "`?` and `%` in the password.\n"
-                    "- **Network Access:** confirm the Streamlit Cloud app can reach Atlas. "
-                    "For diagnosis only, `0.0.0.0/0` allows all IPv4 sources; this is less secure.\n"
-                    "- **Cluster:** confirm the Atlas cluster is active and not paused."
-                )
-    else:
-        store = MongoMemoryStore(None)
-        st.caption("Long-term memory: off · Session memory: on")
-    st.markdown("---")
-    st.caption("Public repositories only · GitHub token is optional but recommended for higher API limits")
+        return os.getenv(name, default)
 
 
-st.title("Repository intelligence, at a glance.")
-st.markdown("<p class='muted'>Inspect a public GitHub repository, understand its stack, and ask technical follow-up questions.</p>", unsafe_allow_html=True)
-
-url_col, action_col = st.columns([5, 1.25], vertical_alignment="bottom")
-with url_col:
-    repo_url = st.text_input("GitHub repository URL", placeholder="https://github.com/owner/repository",
-                             value=st.session_state.repo_url, label_visibility="visible")
-with action_col:
-    analyze_clicked = st.button("Analyze repository", type="primary", use_container_width=True)
-
-if analyze_clicked:
-    st.session_state.activity = []
-    st.session_state.last_error = None
+def discover_gemini_models(api_key: str) -> list[str]:
+    """Validate the key and return generateContent models discoverable for this key."""
+    if not api_key.strip():
+        raise ValueError("Enter a Gemini API key.")
+    client = genai.Client(api_key=api_key.strip())
+    models: list[str] = []
     try:
-        owner, repo = GitHubClient.parse_repo_url(repo_url)
-        client = GitHubClient(token=github_token)
-        log_activity(f"repository_info → GET /repos/{owner}/{repo}")
-        info = client.repository_info(owner, repo)
-        log_activity(f"language_analyzer → GET /repos/{owner}/{repo}/languages")
-        languages = client.languages(owner, repo)
-        log_activity(f"readme_reader → GET /repos/{owner}/{repo}/readme")
-        readme = client.readme(owner, repo)
-        st.session_state.repo_url = repo_url.strip()
-        st.session_state.repo_info = info
-        st.session_state.languages = languages
-        st.session_state.readme = readme
-        st.session_state.analysis = None
-        st.session_state.messages = []
-        if not gemini_key.strip():
-            st.warning("Repository data loaded. Add a Gemini key in the sidebar to generate the AI analysis.")
-        else:
-            st.session_state.analysis = run_agent_with_live_progress(
-                gemini_key,
-                lambda analyst: analyst.analyze(repo_url),
-                "RepositoryAnalystAgent is preparing the technical report…",
-            )
-        if store.available:
-            store.save("streamlit-user", repo_url.strip(), info)
+        for model in client.models.list():
+            name = (getattr(model, "name", None) or "").removeprefix("models/")
+            actions = getattr(model, "supported_actions", None) or []
+            if name.startswith("gemini-") and any(str(action).lower() == "generatecontent" for action in actions):
+                models.append(name)
+    finally:
+        client.close()
+    if not models:
+        raise RuntimeError("The API key was accepted, but no Gemini generateContent models compatible with the app were returned.")
+    return sorted(set(models), key=lambda x: ("flash" not in x.lower(), x))
+
+
+@st.cache_resource(show_spinner=False)
+def get_memory_store(uri: str) -> MemoryStore:
+    return MemoryStore(uri or None)
+
+
+def safe_error(exc: Exception) -> str:
+    message = str(exc)
+    # Never expose secrets even if a provider includes request details in its exception.
+    for secret in (st.session_state.get("gemini_key", ""), st.session_state.get("github_token", ""), st.session_state.get("mongo_uri", "")):
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    return message[:1200]
+
+
+def worker(queue_obj: queue.Queue, api_key: str, model: str, github_token: str,
+           repository_url: str, run_id: str) -> None:
+    """Background worker: no Streamlit calls and no session-state access."""
+    try:
+        queue_obj.put({"type": "activity", "event": "worker_started", "detail": "Background execution started.", "status": "running"})
+        analyst = RepositoryAnalystAgent(api_key=api_key, selected_model=model,
+                                         github_token=github_token or None, activity_queue=queue_obj)
+        result = analyst.analyze(repository_url)
+        queue_obj.put({"type": "result", "result": result})
+        queue_obj.put({"type": "done", "status": "success"})
     except Exception as exc:
-        st.session_state.last_error = str(exc)
+        logger.exception("Repository analysis failed (run_id=%s)", run_id)
+        queue_obj.put({"type": "error", "message": str(exc)[:1200]})
+        queue_obj.put({"type": "done", "status": "failed"})
 
-if st.session_state.last_error:
-    st.error(st.session_state.last_error)
 
-info = st.session_state.repo_info
-if info:
-    st.markdown(f"### [{info['name']}]({info['url']})")
-    st.caption(info["description"])
-    metrics = st.columns(4)
-    metrics[0].metric("⭐ Stars", f"{info['stars']:,}")
-    metrics[1].metric("⑂ Forks", f"{info['forks']:,}")
-    metrics[2].metric("◉ Open issues", f"{info['open_issues']:,}")
-    metrics[3].metric("Owner", info["owner"])
+def init_state() -> None:
+    defaults = {
+        "gemini_key": "", "gemini_models": [], "selected_model": "", "gemini_validated": False,
+        "github_token": secret_value("GITHUB_TOKEN"), "mongo_uri": secret_value("MONGODB_URI"),
+        "session_id": str(uuid.uuid4()), "repo_url": "", "repo_result": None,
+        "analysis_report": "", "conversation": [], "activity_history": [],
+        "run_queue": None, "run_thread": None, "run_active": False, "run_started": None,
+        "run_finished": None, "run_status": "idle", "run_id": None, "run_error": None,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
 
-    left, right = st.columns([1.05, 1.4], gap="large")
-    with left:
-        st.markdown("### Language breakdown")
-        if st.session_state.languages:
-            df = pd.DataFrame([
-                {"Language": name, "Bytes": count}
-                for name, count in st.session_state.languages.items()
-            ]).sort_values("Bytes", ascending=False)
-            fig = px.pie(df, names="Language", values="Bytes", hole=0.52,
-                         template="plotly_dark")
-            fig.update_layout(margin=dict(t=10, b=10, l=10, r=10), paper_bgcolor="rgba(0,0,0,0)")
-            st.plotly_chart(fig, use_container_width=True)
-            total = int(df["Bytes"].sum())
-            st.dataframe(pd.DataFrame({
-                "Language": df["Language"],
-                "Approx. share": [f"{v / total:.1%}" if total else "0%" for v in df["Bytes"]]
-            }), hide_index=True, use_container_width=True)
-            st.caption("Based on GitHub's language byte counts; not a line-of-code measurement.")
+
+init_state()
+
+# Sidebar configuration
+with st.sidebar:
+    st.markdown("# 🧭 RepoPilot AI")
+    st.caption("GitHub Repository Analyst Agent")
+    st.divider()
+    st.subheader("Gemini configuration")
+    st.text_input("Gemini API key", type="password", key="gemini_key", help="Your key is used only for this session.")
+    if st.button("Validate key & discover models", use_container_width=True):
+        st.session_state.gemini_validated = False
+        st.session_state.gemini_models = []
+        try:
+            models = discover_gemini_models(st.session_state.gemini_key)
+            st.session_state.gemini_models = models
+            st.session_state.gemini_validated = True
+            preferred = "gemini-3.5-flash-lite"
+            if not st.session_state.selected_model or st.session_state.selected_model not in models:
+                st.session_state.selected_model = preferred if preferred in models else models[0]
+            st.success(f"Connected. Found {len(models)} compatible model(s).")
+        except Exception as exc:
+            st.error(safe_error(exc))
+    if st.session_state.gemini_validated and st.session_state.gemini_models:
+        st.selectbox("Gemini model", st.session_state.gemini_models, key="selected_model")
+        st.success("Gemini model discovery validated")
+    else:
+        st.info("Validate your API key to load the models available to it.")
+
+    st.divider()
+    st.subheader("GitHub configuration")
+    st.text_input("GitHub Personal Access Token (optional)", type="password", key="github_token")
+    st.caption("Public repositories work without a token. A token increases the API rate limit.")
+
+    st.divider()
+    st.subheader("Persistent memory (optional)")
+    st.text_input("MongoDB Atlas URI", type="password", key="mongo_uri")
+    memory = get_memory_store(st.session_state.mongo_uri or "")
+    if memory.connected:
+        st.success(memory.diagnostic)
+    else:
+        st.caption(memory.diagnostic)
+    st.caption("Without MongoDB, session memory remains fully available.")
+    if st.button("Clear session data", use_container_width=True):
+        keep = {"gemini_key", "gemini_models", "selected_model", "gemini_validated", "github_token", "mongo_uri"}
+        for key in list(st.session_state.keys()):
+            if key not in keep:
+                del st.session_state[key]
+        st.rerun()
+
+st.title("RepoPilot AI")
+st.markdown("Analyze GitHub repositories, understand their technology stack, and ask evidence-grounded technical questions.")
+
+with st.container(border=True):
+    c1, c2 = st.columns([5, 1])
+    with c1:
+        st.text_input("GitHub repository URL", key="repo_url", placeholder="https://github.com/owner/repository")
+    with c2:
+        st.write("")
+        st.write("")
+        start_clicked = st.button("Analyze repository", type="primary", use_container_width=True,
+                                  disabled=st.session_state.run_active)
+    if start_clicked:
+        try:
+            _, _, canonical = parse_repository_url(st.session_state.repo_url)
+            if not st.session_state.gemini_validated or not st.session_state.selected_model:
+                raise ValueError("Validate your Gemini API key and select a model in the sidebar first.")
+            if st.session_state.run_active:
+                raise ValueError("An analysis is already running in this session.")
+            q: queue.Queue = queue.Queue()
+            run_id = str(uuid.uuid4())
+            # Capture immutable configuration on the main Streamlit thread.
+            api_key = str(st.session_state.gemini_key)
+            selected_model = str(st.session_state.selected_model)
+            github_token = str(st.session_state.github_token or "")
+            st.session_state.activity_history = []
+            st.session_state.repo_result = None
+            st.session_state.analysis_report = ""
+            st.session_state.run_queue = q
+            st.session_state.run_started = time.monotonic()
+            st.session_state.run_finished = None
+            st.session_state.run_active = True
+            st.session_state.run_status = "running"
+            st.session_state.run_error = None
+            st.session_state.run_id = run_id
+            thread = threading.Thread(target=worker, args=(q, api_key, selected_model, github_token, canonical, run_id), daemon=True)
+            st.session_state.run_thread = thread
+            thread.start()
+            st.session_state.repo_url = canonical
+        except Exception as exc:
+            st.error(safe_error(exc))
+
+# Main results and activity panels
+overview_tab, report_tab, activity_tab, chat_tab = st.tabs(["Overview", "Technical report", "Agent activity", "Technical Q&A"])
+
+with overview_tab:
+    result = st.session_state.repo_result
+    if result:
+        info = result["repository_info"]
+        st.subheader(f"{info.get('owner')}/{info.get('name')}")
+        st.write(info.get("description") or "No repository description supplied.")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Stars", f"{info.get('stars', 0):,}")
+        m2.metric("Forks", f"{info.get('forks', 0):,}")
+        m3.metric("Open issues", f"{info.get('open_issues', 0):,}")
+        m4.metric("Default branch", info.get("default_branch") or "—")
+        st.link_button("Open repository on GitHub", info.get("url") or result["repository_url"])
+        st.subheader("Language distribution")
+        language_data = result.get("languages", {}).get("languages", {})
+        if language_data:
+            st.bar_chart({name: value["percentage"] for name, value in language_data.items()}, horizontal=True)
+            st.dataframe([{"Language": name, "Bytes": v["bytes"], "Share": f"{v['percentage']:.2f}%"} for name, v in language_data.items()], hide_index=True, use_container_width=True)
+            st.caption(f"Dominant language: {result['languages'].get('dominant_language') or 'Not available'}")
         else:
-            st.info("No language data returned.")
-    with right:
-        st.markdown("### AI technical analysis")
-        if st.session_state.analysis:
-            st.markdown(st.session_state.analysis)
-        elif gemini_key.strip():
-            if st.button("Generate AI analysis"):
+            st.info("GitHub did not report language statistics for this repository.")
+        with st.expander("Repository README"):
+            readme = result.get("readme", {}).get("content", "")
+            st.markdown(readme[:50000] if readme else "No README content retrieved.")
+    else:
+        st.info("Run an analysis to see repository metadata, language distribution, and README content here.")
+
+with report_tab:
+    if st.session_state.analysis_report:
+        st.markdown(st.session_state.analysis_report)
+    elif st.session_state.run_active:
+        st.info("The agent is working. Follow live execution in the Agent activity tab.")
+    else:
+        st.info("Your technical analysis report will appear here after a successful run.")
+
+with activity_tab:
+    st.subheader("Live Agent Activity")
+    # This fragment polls the thread-safe queue on Streamlit's main thread.
+    @st.fragment(run_every=1 if st.session_state.run_active else None)
+    def render_activity() -> None:
+        q = st.session_state.run_queue
+        if q is not None:
+            while True:
                 try:
-                    st.session_state.analysis = run_agent_with_live_progress(
-                        gemini_key,
-                        lambda analyst: analyst.analyze(st.session_state.repo_url),
-                        "RepositoryAnalystAgent is preparing the technical report…",
-                    )
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
+                    item = q.get_nowait()
+                except queue.Empty:
+                    break
+                if item["type"] == "activity":
+                    st.session_state.activity_history.append(item)
+                elif item["type"] == "result":
+                    st.session_state.repo_result = item["result"]
+                    st.session_state.analysis_report = item["result"]["report"]
+                elif item["type"] == "error":
+                    st.session_state.run_error = item.get("message", "Unknown execution error")
+                elif item["type"] == "done":
+                    st.session_state.run_status = item.get("status", "failed")
+                    st.session_state.run_active = False
+                    st.session_state.run_finished = time.monotonic()
+        started = st.session_state.run_started
+        ended = st.session_state.run_finished
+        elapsed = max(0, (ended or time.monotonic()) - started) if started else 0
+        mm, ss = divmod(int(elapsed), 60)
+        a, b, c = st.columns(3)
+        a.metric("Status", st.session_state.run_status.title())
+        b.metric("Selected model", st.session_state.selected_model or "—")
+        c.metric("Elapsed", f"{mm:02d}:{ss:02d}")
+        if st.session_state.run_active:
+            st.progress(min(0.95, elapsed / 240), text="Agent execution in progress — no completion estimate")
+        elif st.session_state.run_status == "success":
+            st.success(f"Analysis completed in {mm:02d}:{ss:02d}.")
+        elif st.session_state.run_status == "failed":
+            if st.session_state.run_error:
+                st.error(st.session_state.run_error)
+            elif st.session_state.run_started:
+                st.error("The analysis failed. Review the activity events above.")
+        if st.session_state.activity_history:
+            for event in st.session_state.activity_history:
+                icon = {"success": "✅", "running": "🔄", "error": "❌", "warning": "⚠️"}.get(event.get("status"), "•")
+                st.markdown(f"{icon} **{event.get('event', 'activity')}** — {event.get('detail', '')}")
         else:
-            st.info("Add a Gemini API key in the sidebar to generate an AI report.")
-        with st.expander("README source", expanded=False):
-            st.markdown(st.session_state.readme[:12000] or "No README available.")
+            st.caption("No execution events yet. Start an analysis to see real tool and agent activity.")
+    render_activity()
 
-    st.markdown("---")
-    st.markdown("### Ask about this repository")
-    for item in st.session_state.messages:
-        with st.chat_message(item["role"]):
-            st.markdown(item["content"])
-    question = st.chat_input("Ask about architecture, setup, code organization, or trade-offs…")
-    if question:
-        st.session_state.messages.append({"role": "user", "content": question})
-        with st.chat_message("user"):
-            st.markdown(question)
-        if not gemini_key.strip():
-            answer = "Add your Gemini API key in the sidebar to enable AI follow-up questions."
-        else:
+with chat_tab:
+    st.subheader("Ask about this repository")
+    if not st.session_state.repo_result:
+        st.info("Analyze a repository first. Follow-up questions will then use its retrieved context.")
+    else:
+        for message in st.session_state.conversation:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+        question = st.chat_input("Ask a technical question about the analyzed repository…")
+        if question:
+            st.session_state.conversation.append({"role": "user", "content": question})
+            with st.chat_message("user"):
+                st.markdown(question)
+            result = st.session_state.repo_result
+            context = (f"Repository metadata: {result['repository_info']}\n"
+                       f"Language statistics: {result['languages']}\n"
+                       f"README excerpt: {result['readme'].get('content', '')[:18000]}\n"
+                       f"Previous analysis: {result['report'][:18000]}")
             try:
                 with st.chat_message("assistant"):
-                    answer = run_agent_with_live_progress(
-                        gemini_key,
-                        lambda analyst: analyst.ask(
-                            st.session_state.repo_url, question, st.session_state.messages[:-1]
-                        ),
-                        "RepositoryAnalystAgent is answering your question…",
-                    )
+                    with st.spinner("Consulting the repository context…"):
+                        analyst = RepositoryAnalystAgent(
+                            api_key=st.session_state.gemini_key,
+                            selected_model=st.session_state.selected_model,
+                            github_token=st.session_state.github_token,
+                        )
+                        answer = analyst.answer_question(
+                            result["repository_url"], context,
+                            st.session_state.conversation[:-1], question,
+                        )
                     st.markdown(answer)
+                st.session_state.conversation.append({"role": "assistant", "content": answer})
+                memory.save_message(st.session_state.session_id, result["repository_url"], "user", question)
+                memory.save_message(st.session_state.session_id, result["repository_url"], "assistant", answer)
             except Exception as exc:
-                answer = f"Sorry, I couldn't complete that request: {exc}"
-        st.session_state.messages.append({"role": "assistant", "content": answer})
-        if not gemini_key.strip():
-            with st.chat_message("assistant"):
-                st.markdown(answer)
-
-else:
-    st.markdown("""
-    <div class="repo-card">
-      <h3>Start with a public repository</h3>
-      <p class="muted">Enter a GitHub URL above to retrieve live repository metadata, language statistics, and README documentation.</p>
-      <p>🧭 Repository overview &nbsp; · &nbsp; 📊 Language mix &nbsp; · &nbsp; 💬 Technical Q&amp;A</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-with st.expander("Agent activity", expanded=bool(st.session_state.activity)):
-    if st.session_state.activity:
-        for event in reversed(st.session_state.activity[-30:]):
-            st.markdown(f"`{event['time']}` · {event['message']}")
-    else:
-        st.caption("Tool executions and model retries will appear here.")
-
-button_col1, button_col2 = st.columns(2)
-with button_col1:
-    if st.button("＋ New chat", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
-with button_col2:
-    if st.button("Clear analysis", use_container_width=True):
-        for key in ("analysis", "repo_info", "languages", "readme", "messages", "activity", "repo_url", "last_error"):
-            st.session_state[key] = [] if key in ("messages", "activity") else ({} if key == "languages" else (None if key in ("analysis", "repo_info", "last_error") else ""))
-        st.rerun()
+                st.error(safe_error(exc))

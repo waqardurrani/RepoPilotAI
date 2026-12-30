@@ -1,8 +1,7 @@
-"""GitHub REST client with optional authentication, shared TTL cache, and clear rate-limit errors."""
+"""GitHub REST API client with bounded retries and in-memory response caching."""
 from __future__ import annotations
 
-import base64
-import re
+import hashlib
 import threading
 import time
 from datetime import datetime, timezone
@@ -13,121 +12,131 @@ import requests
 
 
 class GitHubAPIError(RuntimeError):
-    """Raised when GitHub returns an unsuccessful response."""
+    def __init__(self, message: str, *, status_code: int | None = None, reset_at: str | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.reset_at = reset_at
+
+
+class GitHubRateLimitError(GitHubAPIError):
+    pass
+
+
+def parse_repository_url(value: str) -> tuple[str, str, str]:
+    """Return (owner, repo, canonical_url), rejecting profiles/org pages."""
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("Enter a GitHub repository URL.")
+    if not raw.startswith(("https://", "http://")):
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme != "https" or parsed.netloc.lower() not in {"github.com", "www.github.com"}:
+        raise ValueError("Use an HTTPS URL on github.com.")
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) != 2:
+        raise ValueError("A repository URL must contain exactly an owner and repository name.")
+    owner, repo = parts
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not owner or not repo or any(c in owner + repo for c in "?#"):
+        raise ValueError("The GitHub owner or repository name is invalid.")
+    canonical = f"https://github.com/{owner}/{repo}"
+    return owner, repo, canonical
 
 
 class GitHubClient:
-    BASE_URL = "https://api.github.com"
-    _cache: dict[str, tuple[float, Any]] = {}
-    _cache_lock = threading.Lock()
-    CACHE_TTL_SECONDS = 300
-
-    def __init__(self, timeout: int = 20, token: str | None = None) -> None:
-        self.session = requests.Session()
-        headers = {
+    def __init__(self, token: str | None = None, timeout: float = 20.0, cache_ttl: int = 300):
+        self._token = (token or "").strip() or None
+        self.timeout = timeout
+        self.cache_ttl = cache_ttl
+        self._cache: dict[tuple[str, str], tuple[float, Any]] = {}
+        self._lock = threading.RLock()
+        self._session = requests.Session()
+        self._session.headers.update({
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "RepoPilot-AI",
-        }
-        if token and token.strip():
-            headers["Authorization"] = f"Bearer {token.strip()}"
-        self.session.headers.update(headers)
-        self.timeout = timeout
+            "User-Agent": "RepoPilot-AI/1.0",
+        })
+        if self._token:
+            self._session.headers["Authorization"] = f"Bearer {self._token}"
 
-    @staticmethod
-    def parse_repo_url(url: str) -> tuple[str, str]:
-        value = url.strip()
-        if not value:
-            raise ValueError("Enter a GitHub repository URL.")
-        if "://" not in value:
-            value = "https://" + value
-        parsed = urlparse(value)
-        if parsed.netloc.lower() not in {"github.com", "www.github.com"}:
-            raise ValueError("URL must point to github.com.")
-        parts = [p for p in parsed.path.strip("/").split("/") if p]
-        if len(parts) < 2:
-            raise ValueError("Use a repository URL such as https://github.com/owner/repo.")
-        owner, repo = parts[0], re.sub(r"\.git$", "", parts[1])
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
-            raise ValueError("The repository URL contains invalid owner or repository characters.")
-        return owner, repo
+    @property
+    def authenticated(self) -> bool:
+        return self._token is not None
 
-    @staticmethod
-    def _rate_limit_message(response: requests.Response) -> str:
-        remaining = response.headers.get("X-RateLimit-Remaining", "unknown")
-        reset = response.headers.get("X-RateLimit-Reset")
-        resource = response.headers.get("X-RateLimit-Resource", "core")
-        reset_text = "reset time unavailable"
-        if reset and reset.isdigit():
-            reset_dt = datetime.fromtimestamp(int(reset), tz=timezone.utc)
-            reset_text = f"resets at {reset_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}"
-        detail = ""
-        try:
-            detail = (response.json().get("message") or "").strip()
-        except (ValueError, AttributeError):
-            pass
-        if response.status_code == 429 or remaining == "0":
-            return (
-                f"GitHub {resource} API rate limit exhausted (remaining: {remaining}; {reset_text}). "
-                "Add a GitHub token in the sidebar or wait until the reset time."
-            )
-        return f"GitHub denied this request (HTTP 403). {detail or 'Check token permissions and repository access.'}"
+    def _cache_key(self, endpoint: str) -> tuple[str, str]:
+        auth_context = hashlib.sha256((self._token or "anonymous").encode()).hexdigest()[:12]
+        return endpoint, auth_context
 
-    def _get(self, path: str) -> Any:
-        cache_key = f"{'authenticated' if 'Authorization' in self.session.headers else 'anonymous'}:{path}"
+    def _request(self, endpoint: str) -> dict[str, Any]:
+        key = self._cache_key(endpoint)
         now = time.monotonic()
-        with self._cache_lock:
-            cached = self._cache.get(cache_key)
-            if cached and now - cached[0] < self.CACHE_TTL_SECONDS:
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached and now - cached[0] < self.cache_ttl:
                 return cached[1]
-            if cached:
-                self._cache.pop(cache_key, None)
-
+        url = f"https://api.github.com{endpoint}"
         try:
-            response = self.session.get(f"{self.BASE_URL}{path}", timeout=self.timeout)
+            response = self._session.get(url, timeout=self.timeout)
+        except requests.Timeout as exc:
+            raise GitHubAPIError("GitHub request timed out. Check your connection and retry.") from exc
         except requests.RequestException as exc:
-            raise GitHubAPIError(f"Could not reach GitHub: {exc}") from exc
+            raise GitHubAPIError("Could not connect to GitHub. Check network access and retry.") from exc
 
+        remaining = response.headers.get("X-RateLimit-Remaining")
+        reset_epoch = response.headers.get("X-RateLimit-Reset")
+        reset_at = None
+        if reset_epoch and reset_epoch.isdigit():
+            reset_at = datetime.fromtimestamp(int(reset_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        if response.status_code == 403 and (remaining == "0" or "rate limit" in response.text.lower()):
+            raise GitHubRateLimitError(
+                f"GitHub API rate limit exhausted. Reset time: {reset_at or 'not supplied by GitHub'}. "
+                f"Authentication configured: {'yes' if self.authenticated else 'no'}. "
+                "Add an optional GitHub token to increase the available request quota.",
+                status_code=403, reset_at=reset_at,
+            )
+        if response.status_code in (401, 403):
+            raise GitHubAPIError("GitHub denied access. Check token permissions or repository visibility.", status_code=response.status_code)
         if response.status_code == 404:
-            raise GitHubAPIError("Repository or resource not found. Confirm the repository is public and the URL is correct.")
-        if response.status_code in (403, 429):
-            raise GitHubAPIError(self._rate_limit_message(response))
+            raise GitHubAPIError("Repository or requested content was not found. It may be private or unavailable.", status_code=404)
+        if response.status_code >= 500:
+            raise GitHubAPIError(f"GitHub is temporarily unavailable (HTTP {response.status_code}).", status_code=response.status_code)
+        if not response.ok:
+            raise GitHubAPIError(f"GitHub API request failed (HTTP {response.status_code}).", status_code=response.status_code)
         try:
-            response.raise_for_status()
             data = response.json()
-        except (requests.RequestException, ValueError) as exc:
-            raise GitHubAPIError(f"GitHub API request failed: {exc}") from exc
-
-        with self._cache_lock:
-            self._cache[cache_key] = (time.monotonic(), data)
+        except ValueError as exc:
+            raise GitHubAPIError("GitHub returned an invalid JSON response.") from exc
+        with self._lock:
+            self._cache[key] = (time.monotonic(), data)
         return data
 
     def repository_info(self, owner: str, repo: str) -> dict[str, Any]:
-        data = self._get(f"/repos/{owner}/{repo}")
+        data = self._request(f"/repos/{owner}/{repo}")
         return {
-            "name": data.get("full_name", f"{owner}/{repo}"),
-            "description": data.get("description") or "No description provided.",
-            "stars": data.get("stargazers_count", 0),
-            "forks": data.get("forks_count", 0),
-            "open_issues": data.get("open_issues_count", 0),
-            "owner": (data.get("owner") or {}).get("login", owner),
-            "url": data.get("html_url", f"https://github.com/{owner}/{repo}"),
-            "default_branch": data.get("default_branch", "main"),
-            "updated_at": data.get("updated_at"),
-            "license": (data.get("license") or {}).get("spdx_id"),
+            "name": data.get("name"), "owner": (data.get("owner") or {}).get("login"),
+            "description": data.get("description"), "stars": data.get("stargazers_count", 0),
+            "forks": data.get("forks_count", 0), "open_issues": data.get("open_issues_count", 0),
+            "default_branch": data.get("default_branch"), "created_at": data.get("created_at"),
+            "updated_at": data.get("updated_at"), "url": data.get("html_url"),
+            "visibility": data.get("visibility"),
         }
 
-    def languages(self, owner: str, repo: str) -> dict[str, int]:
-        result = self._get(f"/repos/{owner}/{repo}/languages")
-        return {str(k): int(v) for k, v in result.items()}
+    def languages(self, owner: str, repo: str) -> dict[str, Any]:
+        data = self._request(f"/repos/{owner}/{repo}/languages")
+        total = sum(int(v) for v in data.values())
+        distribution = {
+            name: {"bytes": int(byte_count), "percentage": (int(byte_count) / total * 100 if total else 0.0)}
+            for name, byte_count in sorted(data.items(), key=lambda item: item[1], reverse=True)
+        }
+        dominant = max(data, key=data.get) if data else None
+        return {"languages": distribution, "total_bytes": total, "dominant_language": dominant}
 
-    def readme(self, owner: str, repo: str) -> str:
-        data = self._get(f"/repos/{owner}/{repo}/readme")
+    def readme(self, owner: str, repo: str) -> dict[str, Any]:
+        # GitHub's dedicated README endpoint returns Base64 content for JSON requests.
+        data = self._request(f"/repos/{owner}/{repo}/readme")
+        import base64
         encoded = data.get("content", "")
-        if not encoded:
-            return "This repository does not have a readable README."
-        try:
-            content = base64.b64decode(encoded).decode("utf-8", errors="replace")
-        except (ValueError, TypeError) as exc:
-            raise GitHubAPIError("GitHub returned an invalid README encoding.") from exc
-        return content[:30000]
+        content = base64.b64decode(encoded).decode("utf-8", errors="replace")
+        return {"name": data.get("name", "README"), "path": data.get("path"), "html_url": data.get("html_url"), "content": content}
